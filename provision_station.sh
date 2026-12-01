@@ -70,7 +70,10 @@ fi
 if [[ -n "${RETENTION_DAYS:-}" ]]; then
     "$SCINTPI_ROOT/setup_storage_retention.sh" $([[ "$DRY_RUN" == true ]] && echo --dry-run) "$ID"
 else
-    echo "✔ no retention rule: all observations are kept"
+    echo "✔ no retention rule: all observations are kept; 7-day soft delete protects them"
+    run storage account blob-service-properties update -g "$RESOURCE_GROUP" -n "$STORAGE_ACCOUNT" \
+        --enable-delete-retention true --delete-retention-days 7 \
+        --enable-container-delete-retention true --container-delete-retention-days 7 --output none
     if az storage account management-policy show -g "$RESOURCE_GROUP" --account-name "$STORAGE_ACCOUNT" --output none 2>/dev/null; then
         echo "⚠️  $STORAGE_ACCOUNT has a lifecycle policy even though stations/$ID.env keeps all data. Review it in the portal; this script does not delete policies."
     fi
