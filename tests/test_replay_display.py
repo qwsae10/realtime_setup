@@ -1,7 +1,7 @@
 import unittest
 import pandas as pd
 from pandas.testing import assert_frame_equal
-from replay_display import replay_display_data, replay_status
+from replay_display import replay_display_data, replay_enabled_now, replay_status
 
 class ReplayTests(unittest.TestCase):
     def setUp(self):
@@ -39,5 +39,13 @@ class ReplayTests(unittest.TestCase):
     def test_disabled_or_empty_is_unchanged(self):
         assert_frame_equal(replay_display_data(self.source,self.now,False),self.source)
         self.assertTrue(replay_display_data(self.source.iloc[:0],self.now,True).empty)
+
+    def test_replay_requires_deadline_and_expires_at_it(self):
+        deadline=self.now+pd.Timedelta('24h')
+        self.assertFalse(replay_enabled_now(True,'',self.now))
+        self.assertTrue(replay_enabled_now(True,deadline,self.now))
+        self.assertFalse(replay_enabled_now(True,deadline,deadline))
+        self.assertFalse(replay_enabled_now(True,deadline,deadline+pd.Timedelta('1min')))
+        self.assertFalse(replay_enabled_now(True,'bad date',self.now))
 
 if __name__=='__main__':unittest.main()

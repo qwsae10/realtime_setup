@@ -15,12 +15,13 @@ import pytz
 import threading # Added for background updates
 from dash.exceptions import MissingCallbackContextException
 from flask import jsonify
-from replay_display import replay_display_data, replay_status
+from replay_display import replay_display_data, replay_enabled_now, replay_status
 
 # --- CONFIGURATION ---
 LOCAL_DATA_DIR = os.getenv("DATA_MOUNT_PATH", "dataforday")
 GLOBAL_STATUS = "Initializing..."
 DASHBOARD_REPLAY_ENABLED = os.getenv("DASHBOARD_REPLAY_ENABLED", "false").lower() == "true"
+DASHBOARD_REPLAY_UNTIL_UTC = os.getenv("DASHBOARD_REPLAY_UNTIL_UTC", "")
 UPDATE_INTERVAL_MS = 300000 # Update graphs every 5 minutes
 S4_MIN_SAMPLES = 200 # S4 is visible only above this per-band sample count
 HEALTH_WINDOW_HOURS = float(os.getenv("HEALTH_WINDOW_HOURS", "24"))
@@ -156,7 +157,8 @@ def manual_ut_time_limits(start_text, end_text, reference_time):
 
 def display_data():
     """Project archived data for display; GLOBAL_DF remains real observations."""
-    return replay_display_data(GLOBAL_DF, enabled=DASHBOARD_REPLAY_ENABLED)
+    enabled = replay_enabled_now(DASHBOARD_REPLAY_ENABLED, DASHBOARD_REPLAY_UNTIL_UTC)
+    return replay_display_data(GLOBAL_DF, enabled=enabled)
 
 
 def default_manual_window(hours):
@@ -653,7 +655,7 @@ logger.info("Pre-loading local data into memory...")
 def initial_data_load():
     """Serve the verified archive quickly while mounted-file reads run later."""
     archive = os.path.join(os.path.dirname(__file__), "replay_archive.csv.gz")
-    if DASHBOARD_REPLAY_ENABLED and os.path.isfile(archive):
+    if replay_enabled_now(DASHBOARD_REPLAY_ENABLED, DASHBOARD_REPLAY_UNTIL_UTC) and os.path.isfile(archive):
         try:
             data = pd.read_csv(archive, parse_dates=["datetime"])
             required = {"datetime", "system", "prn", "s4_f1", "s4_f2", "TEC", "az", "elev"}

@@ -5,6 +5,19 @@ REPLAY_PERIOD = pd.Timedelta(hours=24)
 FRESH_FOR = pd.Timedelta(minutes=15)
 
 
+def replay_enabled_now(enabled, until, now=None):
+    if not enabled or not until:
+        return False
+    try:
+        deadline = pd.Timestamp(until)
+        current = pd.Timestamp.now(tz='UTC') if now is None else pd.Timestamp(now)
+        deadline = deadline.tz_localize('UTC') if deadline.tzinfo is None else deadline.tz_convert('UTC')
+        current = current.tz_localize('UTC') if current.tzinfo is None else current.tz_convert('UTC')
+        return current < deadline
+    except (TypeError, ValueError):
+        return False
+
+
 def replay_display_data(source, now=None, enabled=False):
     """Loop the last recorded day into the present day when real data is stale.
 
