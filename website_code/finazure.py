@@ -17,6 +17,8 @@ from dash.exceptions import MissingCallbackContextException
 from flask import jsonify
 from replay_display import replay_display_data, replay_enabled_now, replay_status
 from data_files import select_files
+from selection import pick_default_satellite
+from html import escape as html_escape
 
 # --- CONFIGURATION ---
 LOCAL_DATA_DIR = os.getenv("DATA_MOUNT_PATH", "dataforday")
@@ -342,7 +344,7 @@ app.index_string = '''
 <html>
     <head>
         {%metas%}
-        <title>ScintPi Dashboard</title>
+        <title>__PAGE_TITLE__</title>
         {%favicon%}
         {%css%}
         <style>
@@ -518,6 +520,7 @@ app.index_string = '''
     </body>
 </html>
 '''
+app.index_string = app.index_string.replace("__PAGE_TITLE__", html_escape(f"ScintPi · {STATION_NAME}"))
 
 # --- HELPER FUNCTIONS ---
 def read_local_csv(filepath):
@@ -748,26 +751,36 @@ def health_check():
     }
     return jsonify(response), 200 if healthy else 503
 
-# Smart default satellite selection
-default_sys, default_prn = "GPS", 1
-initial_prn_options = []
+# Smart default satellite selection: a satellite currently in view.
 initial_display_df = display_data()
-
+default_sys, default_prn = pick_default_satellite(initial_display_df)
+initial_prn_options = []
 if not initial_display_df.empty:
-    dual_freq_df = initial_display_df.dropna(subset=['s4_f2', 'TEC'])
-    if not dual_freq_df.empty:
-        last_good = dual_freq_df.iloc[-1]
-        default_sys, default_prn = last_good['system'], int(last_good['prn'])
-    else:
-        last_row = initial_display_df.iloc[-1]
-        default_sys, default_prn = last_row['system'], int(last_row['prn'])
-
     prns_for_default_sys = initial_display_df[initial_display_df['system'] == default_sys]['prn'].dropna().unique()
     initial_prn_options = [{'label': f"PRN {int(p)}", 'value': int(p)} for p in sorted(prns_for_default_sys)]
 
 logger.info("Data loaded! App is ready.")
 
 sky_manual_start, sky_manual_end = default_manual_window(1)
+
+# Viewport width, so the sky map can use a phone layout (set once per page load).
+app.clientside_callback(
+    "function(pathname) { return window.innerWidth; }",
+    Output('viewport-width', 'data'),
+    Input('url', 'pathname'),
+)
+
+
+# Open the detail panel on a satellite in view at the time of each page load.
+@app.callback(
+    [Output('detail-constellation', 'value', allow_duplicate=True),
+     Output('detail-prn', 'value', allow_duplicate=True)],
+    Input('url', 'pathname'),
+    prevent_initial_call='initial_duplicate',
+)
+def default_detail_satellite(_pathname):
+    return list(pick_default_satellite(display_data()))
+
 detail_manual_start, detail_manual_end = default_manual_window(3)
 main_manual_start, main_manual_end = default_manual_window(5)
 
@@ -785,6 +798,7 @@ app.layout = dbc.Container(
     dcc.Interval(id='clock-update', interval=60000, n_intervals=0),
     # Hidden store for active mobile tab
     dcc.Store(id='mobile-active-tab', data='skyplot'),
+    dcc.Store(id='viewport-width'),
 
     # --- HEADER ---
     dbc.Row([
@@ -882,8 +896,8 @@ app.layout = dbc.Container(
                         ]),
 
                         dbc.Row([
-                            dbc.Col(dbc.Button("Apply", id='btn-sky-apply', color="primary", className="w-100 fw-bold"), width=7),
-                            dbc.Col(dbc.Button("Reset", id='btn-sky-reset', outline=True, color="secondary", className="w-100"), width=5)
+                            dbc.Col(dbc.Button("Apply", id='btn-sky-apply', color="primary", className="w-100 fw-bold text-nowrap px-1"), width=6),
+                            dbc.Col(dbc.Button("Reset", id='btn-sky-reset', outline=True, color="secondary", className="w-100 text-nowrap px-1"), width=6)
                         ])
                     ])
                 ], className="border-0 shadow-sm", style={"height": "100%"})
@@ -955,8 +969,8 @@ app.layout = dbc.Container(
                         ], value='L1', clearable=False, className="mb-4 text-dark"),
 
                         dbc.Row([
-                            dbc.Col(dbc.Button("Apply", id='btn-main-apply', color="primary", className="w-100 fw-bold"), width=7),
-                            dbc.Col(dbc.Button("Reset", id='btn-main-reset', outline=True, color="secondary", className="w-100"), width=5)
+                            dbc.Col(dbc.Button("Apply", id='btn-main-apply', color="primary", className="w-100 fw-bold text-nowrap px-1"), width=6),
+                            dbc.Col(dbc.Button("Reset", id='btn-main-reset', outline=True, color="secondary", className="w-100 text-nowrap px-1"), width=6)
                         ])
                     ])
                 ], className="border-0 shadow-sm", style={"height": "100%"})
@@ -1025,8 +1039,8 @@ app.layout = dbc.Container(
                             dbc.Input(id='detail-elev-mask', type='number', value=10, min=0, max=90, className="mb-3"),
 
                             dbc.Row([
-                                dbc.Col(dbc.Button("Apply", id='btn-detail-apply', color="primary", className="w-100 fw-bold"), width=7),
-                                dbc.Col(dbc.Button("Reset", id='btn-detail-reset', outline=True, color="secondary", className="w-100"), width=5)
+                                dbc.Col(dbc.Button("Apply", id='btn-detail-apply', color="primary", className="w-100 fw-bold text-nowrap px-1"), width=6),
+                                dbc.Col(dbc.Button("Reset", id='btn-detail-reset', outline=True, color="secondary", className="w-100 text-nowrap px-1"), width=6)
                             ])
                         ])
                     ], className="border-0 shadow-sm", style={"height": "100%"})
@@ -1100,15 +1114,17 @@ def toggle_manual_time_controls(sky_window, detail_window, main_window):
 # 1. Skyplot Update
 @app.callback(
     [Output('sky-plot', 'figure'), Output('sky-header-period', 'children')],
-    [Input('btn-sky-apply', 'n_clicks'), Input('btn-sky-reset', 'n_clicks'), Input('live-update', 'n_intervals')],
+    [Input('btn-sky-apply', 'n_clicks'), Input('btn-sky-reset', 'n_clicks'), Input('live-update', 'n_intervals'),
+     Input('viewport-width', 'data')],
     [State('sky-elev-mask', 'value'), State('sky-time-window', 'value'),
      State('sky-manual-start', 'value'), State('sky-manual-end', 'value'),
      State('sky-band', 'value'), State('sky-s4-min', 'value'), State('sky-s4-max', 'value')]
 )
 def update_skyplot(
-    apply_clicks, reset_clicks, n_intervals, elev_mask, time_window,
+    apply_clicks, reset_clicks, n_intervals, viewport_width, elev_mask, time_window,
     manual_start, manual_end, band, s4_min, s4_max
 ):
+    narrow = bool(viewport_width) and viewport_width <= 768
     if get_triggered_id() == 'btn-sky-reset':
         elev_mask, time_window, band, s4_min, s4_max = 10, 1, 'L1', 0, 0.6
 
@@ -1156,9 +1172,13 @@ def update_skyplot(
         fig_sky.add_trace(go.Scatterpolar(
             r=90 - recent['elev'], theta=recent['az'], mode='markers', text=recent['elev'].round(1),
             marker=dict(color=recent.get(s4_col, 0), colorscale='Turbo', size=11, opacity=0.8,
-                        cmin=s4_min, cmax=s4_max, colorbar=dict(
+                        cmin=s4_min, cmax=s4_max, colorbar=(dict(
+                            title=dict(text=y_axis_title, font=dict(size=15), side="top"),
+                            tickfont=dict(size=13), thickness=12, len=0.9,
+                            orientation="h", x=0.5, xanchor="center", y=-0.08, yanchor="top")
+                            if narrow else dict(
                             title=dict(text=y_axis_title, font=dict(size=20)),
-                            tickfont=dict(size=17), thickness=20, len=0.8)),
+                            tickfont=dict(size=17), thickness=20, len=0.8))),
             customdata=recent[['prn', 'system', 'time_utc_disp']],
             hovertemplate="<b>%{customdata[1]} PRN %{customdata[0]}</b><br>UTC: %{customdata[2]}<br>Elev: %{text}°<br>Az: %{theta:.1f}°<br>S4: %{marker.color:.3f}<extra></extra>"
         ))
@@ -1168,15 +1188,17 @@ def update_skyplot(
         paper_bgcolor="rgba(0,0,0,0)",
         polar=dict(
             radialaxis=dict(
-                range=[0, 90], showticklabels=True, tickfont=dict(size=17),
+                range=[0, 90], showticklabels=True,
+                tickfont=dict(size=13 if narrow else 15, color='rgba(255,255,255,0.7)'),
+                angle=67.5,  # between the N and NE azimuth labels
                 tickvals=[0, 30, 60, 90],
                 ticktext=['90°', '60°', '30°', '0°'],
                 gridcolor='rgba(255,255,255,0.1)'),
             angularaxis=dict(
-                direction="clockwise", rotation=90, tickfont=dict(size=17),
+                direction="clockwise", rotation=90, tickfont=dict(size=14 if narrow else 17),
                 gridcolor='rgba(255,255,255,0.1)')
         ),
-        margin=dict(t=18, b=35, l=45, r=70)
+        margin=dict(t=18, b=90, l=48, r=48) if narrow else dict(t=18, b=35, l=45, r=70)
     )
     return fig_sky, period_label
 
@@ -1437,9 +1459,9 @@ def update_main_timeline(
             gridcolor='rgba(255,255,255,0.05)', tickmode='array',
             tickvals=tick_values, ticktext=tick_labels,
             tickfont=dict(size=18)),
-        margin=dict(l=90, r=30, t=22, b=78),
+        margin=dict(l=90, r=30, t=56, b=78),
         legend=dict(
-            orientation="h", yanchor="top", y=0.98, xanchor="center", x=0.5,
+            orientation="h", yanchor="bottom", y=1.01, xanchor="center", x=0.5,
             font=dict(size=17), bordercolor="rgba(255,255,255,0.1)",
             bgcolor="rgba(0,0,0,0.4)")
     )

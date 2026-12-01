@@ -11,7 +11,7 @@ MOUNT_PATH="/mounts/scintpidata"
 # code-only deploy takes effect without rebuilding the Python environment.
 STARTUP_COMMAND="cd /home/site/wwwroot && gunicorn --bind=0.0.0.0:8000 --timeout 1800 --access-logfile - --error-logfile - finazure:server"
 # Files shipped by every deploy. Keep in sync with website_code imports.
-DASHBOARD_FILES=(finazure.py replay_display.py data_files.py requirements.txt)
+DASHBOARD_FILES=(finazure.py replay_display.py data_files.py selection.py requirements.txt)
 
 die() { echo "❌ $*" >&2; exit 1; }
 
