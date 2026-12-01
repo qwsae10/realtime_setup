@@ -87,8 +87,10 @@ already contains uploaded observations. Update the app in place:
 ## Optional display replay
 
 Replay is disabled by default. Set `DASHBOARD_REPLAY_ENABLED=true` only for a
-station that needs a temporary display of its last recorded 24 hours. The status
-identifies the archive date. Original measurements and timestamps remain intact,
+station that needs a temporary display of its last recorded 24 hours, and set
+`DASHBOARD_REPLAY_UNTIL_UTC` to an ISO time no more than 24 hours ahead (for
+example `2026-12-02T21:00:00Z`). Replay stays off when the deadline is missing,
+invalid or past. The status identifies the archive date. Original measurements and timestamps remain intact,
 and `/health` continues to evaluate real observations. Data less than 15 minutes
 old automatically bypass replay. Set the option back to `false` after recovery.
 

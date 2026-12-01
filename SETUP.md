@@ -11,7 +11,7 @@ GNSS receiver
     ↓
 Raspberry Pi: realtime_2026 writes CSV files into RT/
     ↓ every 5 minutes
-automation.py uploads the files and removes the successful local copies
+automation.py uploads newest files first, in parallel, and removes confirmed local copies
     ↓
 Azure Blob Storage: rolling 72-hour buffer in the scintpi container
     ↓
