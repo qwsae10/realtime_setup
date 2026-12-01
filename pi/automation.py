@@ -3,11 +3,15 @@ import sys
 import time
 import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from azure.storage.blob import BlobServiceClient, ContentSettings
+from azure.storage.blob import BlobServiceClient, ContainerClient, ContentSettings
 from azure.core.exceptions import ResourceNotFoundError
 
 # ScintPi station uploader, revised 2026-12-01 (installed at JRO as
 # /home/pi/scintpi/automation.py).
+# Credentials live in a private env file (default /home/pi/scintpi/uploader.env,
+# mode 600), not in this code. Preferred: AZURE_BLOB_CONTAINER_URL, a container
+# URL with a SAS tied to a revocable stored access policy (provision_station.sh
+# writes it). Fallback: AZURE_CONNECTION_STRING (account key).
 # - Newest files first, so the dashboard receives current minutes before the backlog.
 # - Re-lists the queue after every batch so newly written minutes keep priority.
 # - Parallel uploads; a file is deleted locally only after a confirmed upload
@@ -64,16 +68,34 @@ def _sync_one(container, source_folder, filename):
     return "uploaded"
 
 
-def sync_to_azure(connection_string, container_name, source_folder):
-    try:
-        service = BlobServiceClient.from_connection_string(connection_string)
-        container = service.get_container_client(container_name)
+def load_env(path):
+    """Parse KEY=VALUE lines (no shell expansion). Missing file -> {}."""
+    values = {}
+    if not os.path.exists(path):
+        return values
+    with open(path) as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip().strip('"').strip("'")
+    return values
+
+
+def container_from_config(cfg):
+    if cfg.get("AZURE_BLOB_CONTAINER_URL"):
+        return ContainerClient.from_container_url(cfg["AZURE_BLOB_CONTAINER_URL"])
+    if cfg.get("AZURE_CONNECTION_STRING"):
+        service = BlobServiceClient.from_connection_string(cfg["AZURE_CONNECTION_STRING"])
+        container = service.get_container_client(cfg.get("CONTAINER_NAME", "scintpi"))
         if not container.exists():
             container.create_container()
-    except Exception as e:
-        print(f"Connection Error: {e}", flush=True)
-        return
+        return container
+    raise SystemExit("No AZURE_BLOB_CONTAINER_URL or AZURE_CONNECTION_STRING configured.")
 
+
+def sync_to_azure(container, source_folder):
     counts = {"uploaded": 0, "identical": 0, "gone": 0, "failed": 0}
     t0 = time.time()
     while True:
@@ -96,14 +118,18 @@ def sync_to_azure(connection_string, container_name, source_folder):
         if failed_here == len(batch):
             print("Every upload in the batch failed; stopping this run.", flush=True)
             break
-    print(f"Sync complete in {time.time() - t0:.0f}s: {counts}", flush=True)
+    if counts["uploaded"] or counts["failed"]:
+        print(f"Sync complete in {time.time() - t0:.0f}s: {counts}", flush=True)
 
 
 if __name__ == "__main__":
-    # --- CONFIGURATION ---
-    # REDACTED - Rotate your keys in the Azure Portal immediately!
-    AZURE_CONNECTION_STRING=""
-    CONTAINER_NAME = "scintpi"   # The name of your container (folder in the cloud)
-    LOCAL_FOLDER = "./RT"
-    
-    sync_to_azure(AZURE_CONNECTION_STRING, CONTAINER_NAME, LOCAL_FOLDER)
+    config_path = os.environ.get("SCINTPI_UPLOADER_ENV", "/home/pi/scintpi/uploader.env")
+    cfg = load_env(config_path)
+    try:
+        container = container_from_config(cfg)
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(f"Connection Error: {e}", flush=True)
+        sys.exit(1)
+    sync_to_azure(container, cfg.get("LOCAL_FOLDER", "/home/pi/scintpi/RT"))

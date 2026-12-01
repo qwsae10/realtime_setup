@@ -3,3 +3,7 @@ deployment.zip
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Station upload credentials (never commit)
+uploader.env
+*-uploader.env

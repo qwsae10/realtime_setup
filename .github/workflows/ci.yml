@@ -1,0 +1,21 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: pip install pandas==2.2.3 numpy==1.26.4
+      - name: Unit tests
+        run: PYTHONPATH=website_code python -m unittest discover -s tests -v
+      - name: Shell syntax
+        run: for f in *.sh lib/*.sh pi/*.sh; do bash -n "$f"; done
+      - name: Station files load
+        run: |
+          source lib/station.sh
+          for id in $(list_station_ids); do (load_station "$id" && echo "ok $id"); done

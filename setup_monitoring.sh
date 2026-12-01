@@ -1,153 +1,69 @@
 #!/usr/bin/env bash
+# Create or update a station's health alert and the shared email action group.
+#
+#   ./setup_monitoring.sh jro utd                      # reuse existing recipients
+#   ./setup_monitoring.sh --email me@example.com --email lab@example.edu --all
+#
+# The alert fires when App Service's /health probe reports unhealthy (offline,
+# or data coverage below the station's threshold) and emails on recovery.
+# --email replaces the action group's recipient list with the addresses given.
+# Health window/threshold come from stations/<id>.env via provision_station.sh;
+# this script never changes them.
 set -Eeuo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib/station.sh"
 
 ACTION_GROUP_NAME="scintpi-dashboard-alerts"
 ACTION_GROUP_SHORT_NAME="ScintPi"
 DRY_RUN=false
-TARGETS=()
-ALERT_EMAIL=""
-
-usage() {
-    cat <<'EOF'
-Usage:
-  ./setup_monitoring.sh [--dry-run] EMAIL [RESOURCE_GROUP/WEBAPP ...]
-
-Examples:
-  ./setup_monitoring.sh --dry-run isaac@example.com
-  ./setup_monitoring.sh isaac@example.com
-  ./setup_monitoring.sh isaac@example.com scintpi-rg/scintpi-dash-utd
-
-With no explicit targets, the script configures every web app in the current
-Azure subscription whose name starts with "scintpi-dash-" or "scintpidashboard".
-
-The email address is used by Azure Monitor. No Gmail password is required.
-EOF
-}
-
-for arg in "$@"; do
-    case "$arg" in
-        --dry-run)
-            DRY_RUN=true
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        */*)
-            TARGETS+=("$arg")
-            ;;
-        *@*)
-            if [[ -n "$ALERT_EMAIL" ]]; then
-                echo "Only one alert email address may be supplied." >&2
-                exit 2
-            fi
-            ALERT_EMAIL="$arg"
-            ;;
-        *)
-            echo "Invalid argument: $arg" >&2
-            usage >&2
-            exit 2
-            ;;
+EMAILS=()
+ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --email) EMAILS+=("$2"); shift ;;
+        --dry-run) DRY_RUN=true ;;
+        -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+        *) ARGS+=("$1") ;;
     esac
+    shift
 done
+[[ ${#ARGS[@]} -gt 0 ]] || die "Name station IDs or --all."
+# shellcheck disable=SC2207
+STATIONS=($(resolve_station_ids "${ARGS[@]}"))
+require_az
+subscription_id="$(az account show --query id -o tsv)"
 
-if [[ -z "$ALERT_EMAIL" ]]; then
-    echo "An alert email address is required." >&2
-    usage >&2
-    exit 2
+load_station "${STATIONS[0]}"
+group_rg="$RESOURCE_GROUP"
+action_group_id="/subscriptions/$subscription_id/resourceGroups/$group_rg/providers/Microsoft.Insights/actionGroups/$ACTION_GROUP_NAME"
+
+if [[ ${#EMAILS[@]} -gt 0 ]]; then
+    echo "Recipients: ${EMAILS[*]}"
+    if [[ "$DRY_RUN" == false ]]; then
+        actions=()
+        n=1
+        for e in "${EMAILS[@]}"; do
+            actions+=(--action email "ScintPiEmail$n" "$e" usecommonalertschema)
+            n=$((n + 1))
+        done
+        az monitor action-group create -g "$group_rg" -n "$ACTION_GROUP_NAME" \
+            --short-name "$ACTION_GROUP_SHORT_NAME" "${actions[@]}" --output none
+    fi
+elif ! az monitor action-group show -g "$group_rg" -n "$ACTION_GROUP_NAME" --output none 2>/dev/null; then
+    die "Action group $ACTION_GROUP_NAME does not exist yet; pass --email ADDRESS."
+else
+    echo "Recipients (unchanged): $(az monitor action-group show -g "$group_rg" -n "$ACTION_GROUP_NAME" --query 'emailReceivers[].emailAddress' -o tsv | tr '\n' ' ')"
 fi
 
-if ! command -v az >/dev/null 2>&1; then
-    echo "Azure CLI is required." >&2
-    exit 1
-fi
-
-if ! az account show >/dev/null 2>&1; then
-    echo "Azure login required. Run: az login" >&2
-    exit 1
-fi
-
-subscription_id="$(az account show --query id --output tsv)"
-subscription_name="$(az account show --query name --output tsv)"
-
-if [[ ${#TARGETS[@]} -eq 0 ]]; then
-    while IFS=$'\t' read -r resource_group app_name; do
-        case "$app_name" in
-            scintpi-dash-*|scintpidashboard*)
-                TARGETS+=("$resource_group/$app_name")
-                ;;
-        esac
-    done < <(az webapp list --query '[].[resourceGroup,name]' --output tsv)
-fi
-
-if [[ ${#TARGETS[@]} -eq 0 ]]; then
-    echo "No ScintPi dashboard web apps were found in the current subscription." >&2
-    echo "Pass targets explicitly as RESOURCE_GROUP/WEBAPP." >&2
-    exit 1
-fi
-
-monitor_resource_group="${TARGETS[0]%%/*}"
-action_group_id="/subscriptions/$subscription_id/resourceGroups/$monitor_resource_group/providers/Microsoft.Insights/actionGroups/$ACTION_GROUP_NAME"
-
-echo "Azure subscription: $subscription_name"
-echo "Alert email: $ALERT_EMAIL"
-echo "Monitoring targets:"
-printf '  - %s\n' "${TARGETS[@]}"
-echo
-echo "A dashboard is healthy only when /health is online and data covers"
-echo "more than 90% of the previous 24 hours."
-
-if [[ "$DRY_RUN" == true ]]; then
-    echo "Dry run complete; Azure was not changed."
-    exit 0
-fi
-
-echo "Creating or updating the shared email action group..."
-az monitor action-group create \
-    --resource-group "$monitor_resource_group" \
-    --name "$ACTION_GROUP_NAME" \
-    --short-name "$ACTION_GROUP_SHORT_NAME" \
-    --action email ScintPiEmail "$ALERT_EMAIL" usecommonalertschema \
-    --output none
-
-for target in "${TARGETS[@]}"; do
-    resource_group="${target%%/*}"
-    app_name="${target#*/}"
-    app_resource_id="/subscriptions/$subscription_id/resourceGroups/$resource_group/providers/Microsoft.Web/sites/$app_name"
-    alert_name="scintpi-health-$app_name"
-
-    az resource show --ids "$app_resource_id" --output none
-
-    echo "Configuring health monitoring for $app_name..."
-    az webapp config appsettings set \
-        --resource-group "$resource_group" \
-        --name "$app_name" \
-        --settings \
-            HEALTH_WINDOW_HOURS=24 \
-            HEALTH_COVERAGE_THRESHOLD=0.90 \
-            WEBSITE_HEALTHCHECK_MAXPINGFAILURES=10 \
-        --output none
-
-    az webapp config set \
-        --resource-group "$resource_group" \
-        --name "$app_name" \
-        --generic-configurations '{"healthCheckPath":"/health"}' \
-        --output none
-
-    az monitor metrics alert create \
-        --resource-group "$resource_group" \
-        --name "$alert_name" \
-        --description "ScintPi dashboard is offline or has 90% or less data coverage over the previous 24 hours." \
-        --scopes "$app_resource_id" \
-        --condition "avg HealthCheckStatus < 100" \
-        --window-size 15m \
-        --evaluation-frequency 5m \
-        --severity 1 \
-        --action "$action_group_id" \
-        --auto-mitigate true \
-        --output none
+for id in "${STATIONS[@]}"; do
+    load_station "$id"
+    app_id="/subscriptions/$subscription_id/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.Web/sites/$WEBAPP_NAME"
+    window_minutes="$(python3 -c "print(round(float('$HEALTH_WINDOW_HOURS') * 60))")"
+    echo "  $id: alert scintpi-health-$WEBAPP_NAME (unhealthy = offline or coverage ≤ $HEALTH_COVERAGE_THRESHOLD over ${window_minutes} min)"
+    [[ "$DRY_RUN" == true ]] && continue
+    az monitor metrics alert create -g "$RESOURCE_GROUP" -n "scintpi-health-$WEBAPP_NAME" \
+        --description "$STATION_NAME dashboard is offline or its observations are stale (coverage at or below $HEALTH_COVERAGE_THRESHOLD over ${window_minutes} minutes)." \
+        --scopes "$app_id" --condition "avg HealthCheckStatus < 100" \
+        --window-size 15m --evaluation-frequency 5m --severity 1 \
+        --action "$action_group_id" --auto-mitigate true --output none
 done
-
-echo "Monitoring is configured."
-echo "Azure may send a one-time confirmation message to $ALERT_EMAIL."
-echo "Alerts will be sent when a dashboard fails and when it recovers."
+[[ "$DRY_RUN" == true ]] && echo "Dry run; Azure unchanged." || echo "Monitoring configured."
