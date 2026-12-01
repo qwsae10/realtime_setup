@@ -1,13 +1,30 @@
-# ScintPi realtime dashboard
+# ScintPi realtime dashboards
 
-Station-configurable Dash dashboard for ScintPi GNSS observations, with satellite
-sky maps, S4 time series, and satellite profiles containing S4, TEC, elevation,
-and azimuth.
+Raspberry Pi GNSS scintillation stations that upload one-minute S4/TEC files to
+Azure, and a station-configurable Dash dashboard per station with satellite sky
+maps, S4 time series and satellite profiles (S4, TEC, elevation, azimuth).
 
-- [Station setup](SETUP.md)
-- [Dashboard updates and health alerts](DASHBOARD_DEPLOYMENT.md)
-- [Dashboard source](website_code/finazure.py)
-- [Python dependencies](website_code/requirements.txt)
+| Station | Dashboard | Health |
+| --- | --- | --- |
+| Jicamarca (`jro`) | https://scintpi-dash-jro.azurewebsites.net | [/health](https://scintpi-dash-jro.azurewebsites.net/health) |
+| UT Dallas (`utd`) | https://scintpi-dash-utd.azurewebsites.net | [/health](https://scintpi-dash-utd.azurewebsites.net/health) |
+
+QR codes for posters and slides: [`docs/qr/`](docs/qr/).
+
+## Layout
+
+| Path | Purpose |
+| --- | --- |
+| `stations/<id>.env` | One file per station: names, Azure resource names, health and retention settings (no secrets) |
+| `provision_station.sh` | Admin computer: create/reconcile a station's Azure resources, alert and Pi upload credential |
+| `deploy_dashboards.sh` | Admin computer: fast code deploy (`--full` when dependencies change) |
+| `setup_monitoring.sh`, `setup_storage_retention.sh` | Alerts and opt-in Blob retention, per station |
+| `pi/install_pi.sh`, `pi/automation.py` | On the Pi: collector service, newest-first uploader, clock |
+| `website_code/` | Dashboard (`finazure.py`), replay and recent-file selection |
+| `pi/legacy/` | Older collectors kept for reference |
+
+- [Add a station / set up a new Pi](SETUP.md)
+- [Deploy dashboard changes, alerts, retention, replay](DASHBOARD_DEPLOYMENT.md)
 
 ## Preview local observations
 
@@ -15,16 +32,15 @@ and azimuth.
 ./run_local_historic.sh /path/to/realtime/csv/directory
 ```
 
-The script creates a local Python environment and opens the dashboard at
+Creates a local Python environment and opens the dashboard at
 `http://127.0.0.1:8050`. Stop it with Control-C.
 
-## Check before deploying
+## Checks
 
 ```bash
 PYTHONPATH=website_code python -m unittest discover -s tests -v
-./deploy_dashboards.sh --dry-run
+./deploy_dashboards.sh --all --dry-run
 ```
 
-Install `website_code/requirements.txt` before running the Python checks.
-See the deployment guide for station settings, optional replay, and health
-configuration. Publishing source to GitHub does not deploy the Azure apps.
+GitHub Actions runs the tests and shell syntax checks on every push. Publishing
+to GitHub does not deploy Azure.

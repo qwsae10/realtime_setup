@@ -1,87 +1,63 @@
-# Updating all ScintPi dashboards
+# Updating ScintPi dashboards
 
-The dashboard source lives in `website_code/finazure.py`. After changing and
-testing that file, run the updater from the project root.
+Dashboard source: `website_code/` (`finazure.py`, `replay_display.py`,
+`data_files.py`, `requirements.txt`). Station settings: `stations/<id>.env`.
 
-## Preview the targets
+## Fast code deploy (normal case)
 
 ```bash
-./deploy_dashboards.sh --dry-run
+PYTHONPATH=website_code python -m unittest discover -s tests   # or let CI run it
+./deploy_dashboards.sh jro            # one station
+./deploy_dashboards.sh --all          # every station file
+./deploy_dashboards.sh --all --dry-run
 ```
 
-The script automatically finds dashboard apps in the current Azure subscription
-whose names begin with `scintpi-dash-` or `scintpidashboard`.
+The script copies the `.py` files into `/home/site/wwwroot` and restarts the
+app: no ZIP upload and no server-side `pip install`. It refuses (and says why)
+when `requirements.txt` differs from the deployed copy or when the app's
+startup command does not `cd /home/site/wwwroot`; run `provision_station.sh`
+once for an older app to fix the latter. The restart itself still takes a
+couple of minutes while the container unpacks its Python environment and the
+dashboard loads the last day of observations.
 
-## Deploy
+## Full deploy (dependencies changed, or a new app)
 
 ```bash
-./deploy_dashboards.sh
+./deploy_dashboards.sh --full utd
 ```
 
-On the first run for an older app, the script asks for its station name,
-location, and IANA timezone (for example, `America/Lima`). Azure saves those
-values with the app, so later deployments are automatic.
+Uploads a ZIP and lets App Service rebuild the virtual environment (about
+5–10 minutes). This is the only mode that changes an app setting
+(`SCM_DO_BUILD_DURING_DEPLOYMENT=true`, required for the rebuild).
 
-To update only specific apps, list them explicitly:
+Neither mode touches health settings, the startup command, storage mounts or
+the Pis. Those come from `stations/<id>.env` through:
 
 ```bash
-./deploy_dashboards.sh \
-  scintpi-rg/scintpi-dash-utd \
-  OTHER_RESOURCE_GROUP/OTHER_WEBAPP
+./provision_station.sh <id> --dry-run   # shows what differs from the station file
+./provision_station.sh <id>
 ```
 
-## Before deploying
+## Health alerts
 
-1. Sign in with `az login`.
-2. Select the intended subscription with `az account set --subscription NAME`
-   if you use more than one.
-3. Run the dry run and confirm every intended app appears.
-4. Deploy, then open each URL printed by the script and check the header,
-   plots, controls, and mobile tabs.
-
-The updater packages `finazure.py`, `replay_display.py`, and `requirements.txt`. It also keeps
-the supported Python/Gunicorn startup settings consistent. It does not change
-storage mounts or Raspberry Pi data collection.
-
-Storage retention is managed separately:
+`/health` returns 503 when the app has no real observation coverage above the
+station threshold in its window (JRO: any minute in 15 minutes; UTD: >90% of
+24 hours). App Service probes it, and the alert `scintpi-health-<app>` emails
+the action group `scintpi-dashboard-alerts` when the probe fails and again on
+recovery.
 
 ```bash
-./setup_storage_retention.sh RESOURCE_GROUP/STORAGE_ACCOUNT
+./setup_monitoring.sh --all                                   # (re)create alerts
+./setup_monitoring.sh --email a@x.edu --email b@gmail.com --all   # set recipients
 ```
 
-New station setup runs this automatically.
+## Storage retention
 
-## Configure automatic health alerts
-
-After deploying the dashboard code, preview the monitoring targets:
-
-```bash
-./setup_monitoring.sh --dry-run YOUR_EMAIL@gmail.com
-```
-
-Then enable the alerts:
+Only stations whose file sets `RETENTION_DAYS` get a deletion rule; the script
+refuses others and has no "all accounts" default.
 
 ```bash
-./setup_monitoring.sh YOUR_EMAIL@gmail.com
-```
-
-No Gmail password or app password is needed. Azure Monitor sends the email.
-The app is considered healthy only when it responds and has data in more than
-90% of the minute bins over the previous 24 hours. Azure checks continuously
-and sends an email when the dashboard fails and when it recovers.
-
-Azure only searches the currently selected subscription. If dashboards are in
-different subscriptions, select each subscription and run the deployment and
-monitoring commands once for each.
-
-## Existing UTD app
-
-Do not delete the UTD resource group or storage account: the storage account
-already contains uploaded observations. Update the app in place:
-
-```bash
-./deploy_dashboards.sh scintpi-rg/scintpi-dash-utd
-./setup_monitoring.sh YOUR_EMAIL@gmail.com scintpi-rg/scintpi-dash-utd
+./setup_storage_retention.sh --dry-run utd
 ```
 
 ## Optional display replay
@@ -90,22 +66,19 @@ Replay is disabled by default. Set `DASHBOARD_REPLAY_ENABLED=true` only for a
 station that needs a temporary display of its last recorded 24 hours, and set
 `DASHBOARD_REPLAY_UNTIL_UTC` to an ISO time no more than 24 hours ahead (for
 example `2026-12-02T21:00:00Z`). Replay stays off when the deadline is missing,
-invalid or past. The status identifies the archive date. Original measurements and timestamps remain intact,
-and `/health` continues to evaluate real observations. Data less than 15 minutes
-old automatically bypass replay. Set the option back to `false` after recovery.
+invalid or past. The status identifies the archive date. Original measurements
+and timestamps remain intact, and `/health` continues to evaluate real
+observations. Data less than 15 minutes old automatically bypass replay. Set the
+option back to `false` after recovery.
 
 An optional `website_code/replay_archive.csv.gz` startup cache can contain
-processed observations with their original timestamps. It is not included in the
-repository or deployment ZIP. Without it, the app reads the mounted CSV files.
-
-Deployment and monitoring scripts apply their standard 24-hour, 90% health
-settings. Reapply any station-specific health settings after running them.
+processed observations with their original timestamps. It is not in the
+repository or the deployment.
 
 ## Local checks
 
-With the dashboard requirements installed, run from the repository root:
-
 ```bash
 PYTHONPATH=website_code python -m unittest discover -s tests -v
-bash -n deploy_dashboards.sh setup_everything.sh setup_monitoring.sh setup_storage_retention.sh run_local_historic.sh
+for f in *.sh lib/*.sh pi/*.sh; do bash -n "$f"; done
+./run_local_historic.sh /path/to/csv/directory     # dashboard at http://127.0.0.1:8050
 ```

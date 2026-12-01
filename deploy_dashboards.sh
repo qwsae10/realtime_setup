@@ -1,184 +1,93 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# Deploy dashboard code to one or more stations.
+#
+#   ./deploy_dashboards.sh jro                # fast: copy changed .py files, restart
+#   ./deploy_dashboards.sh --full utd         # rebuild Python environment (requirements changed)
+#   ./deploy_dashboards.sh --all --dry-run
+#
+# Code-only deploys copy website_code/*.py into /home/site/wwwroot and restart
+# the app; no Oryx build runs. --full uploads a ZIP and lets App Service rebuild
+# the virtual environment, which takes several minutes. Neither mode changes the
+# station's health settings or startup command; provision_station.sh owns those.
+set -Eeuo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib/station.sh"
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-CODE_DIR="$SCRIPT_DIR/website_code"
+MODE=code
 DRY_RUN=false
-TARGETS=()
-
-usage() {
-    cat <<'EOF'
-Usage:
-  ./deploy_dashboards.sh [--dry-run] [RESOURCE_GROUP/WEBAPP ...]
-
-With no targets, the script updates every web app in the current Azure
-subscription whose name starts with "scintpi-dash-" or "scintpidashboard".
-EOF
-}
-
+ARGS=()
 for arg in "$@"; do
     case "$arg" in
-        --dry-run)
-            DRY_RUN=true
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        */*)
-            TARGETS+=("$arg")
-            ;;
-        *)
-            echo "Invalid target: $arg (expected RESOURCE_GROUP/WEBAPP)" >&2
-            usage >&2
-            exit 2
-            ;;
+        --full) MODE=full ;;
+        --dry-run) DRY_RUN=true ;;
+        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+        *) ARGS+=("$arg") ;;
     esac
 done
+[[ ${#ARGS[@]} -gt 0 ]] || die "Name station IDs (e.g. jro utd) or --all."
+# shellcheck disable=SC2207  # station IDs are validated [a-z0-9] tokens
+STATIONS=($(resolve_station_ids "${ARGS[@]}"))  # macOS bash 3.2 has no mapfile
 
-for command_name in az zip; do
-    if ! command -v "$command_name" >/dev/null 2>&1; then
-        echo "Missing required command: $command_name" >&2
+for f in "${DASHBOARD_FILES[@]}"; do
+    [[ -f "$CODE_DIR/$f" ]] || die "Missing $CODE_DIR/$f"
+done
+require_az
+
+kudu_get() {  # kudu_get APP PATH -> file contents on stdout (empty if missing)
+    local token
+    token="$(az account get-access-token --resource https://management.azure.com/ --query accessToken -o tsv)"
+    curl -s --fail --max-time 30 -H "Authorization: Bearer $token" \
+        "https://$1.scm.azurewebsites.net/api/vfs/site/wwwroot/$2" || true
+}
+
+for id in "${STATIONS[@]}"; do
+    load_station "$id"
+    echo "== $id → $WEBAPP_NAME ($MODE deploy)"
+    az webapp show -g "$RESOURCE_GROUP" -n "$WEBAPP_NAME" --query state -o tsv >/dev/null \
+        || die "$WEBAPP_NAME not found; run ./provision_station.sh $id first."
+
+    if [[ "$MODE" == code ]]; then
+        startup="$(az webapp config show -g "$RESOURCE_GROUP" -n "$WEBAPP_NAME" --query appCommandLine -o tsv)"
+        if [[ "$startup" != "cd /home/site/wwwroot && "* ]]; then
+            die "$WEBAPP_NAME startup does not cd into wwwroot, so loose files are ignored. Run ./provision_station.sh $id once, then retry (or use --full)."
+        fi
+        deployed_reqs="$(kudu_get "$WEBAPP_NAME" requirements.txt)"
+        if [[ "$deployed_reqs" != "$(cat "$CODE_DIR/requirements.txt")" ]]; then
+            die "requirements.txt differs from the deployed copy; use --full to rebuild the environment."
+        fi
+    fi
+
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "  dry run: would deploy ${DASHBOARD_FILES[*]}"
+        continue
+    fi
+
+    start=$SECONDS
+    if [[ "$MODE" == code ]]; then
+        for f in "${DASHBOARD_FILES[@]}"; do
+            [[ "$f" == requirements.txt ]] && continue
+            echo "  uploading $f"
+            az webapp deploy -g "$RESOURCE_GROUP" -n "$WEBAPP_NAME" --type static \
+                --src-path "$CODE_DIR/$f" --target-path "/home/site/wwwroot/$f" \
+                --restart false --output none
+        done
+        echo "  restarting"
+        az webapp restart -g "$RESOURCE_GROUP" -n "$WEBAPP_NAME" --output none
+        sleep 45  # let the old container stop so the health poll sees the new one
+    else
+        # A ZIP deploy replaces wwwroot, so the environment must be rebuilt by Oryx.
+        az webapp config appsettings set -g "$RESOURCE_GROUP" -n "$WEBAPP_NAME" \
+            --settings SCM_DO_BUILD_DURING_DEPLOYMENT=true --output none
+        tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+        (cd "$CODE_DIR" && zip -q -j "$tmp/dashboard.zip" "${DASHBOARD_FILES[@]}")
+        echo "  uploading ZIP and rebuilding (several minutes)"
+        az webapp deploy -g "$RESOURCE_GROUP" -n "$WEBAPP_NAME" --type zip \
+            --src-path "$tmp/dashboard.zip" --track-status true --timeout 1800 --output none
+    fi
+
+    if wait_for_health "$(app_url)" 900; then
+        echo "  done in $((SECONDS - start)) s: $(app_url)"
+    else
+        echo "⚠️  $WEBAPP_NAME did not answer /health within 15 minutes; check its log stream." >&2
         exit 1
     fi
 done
-
-if [[ ! -f "$CODE_DIR/finazure.py" || ! -f "$CODE_DIR/requirements.txt" ]]; then
-    echo "Run this script from the realtime_setup project; website_code is missing." >&2
-    exit 1
-fi
-
-if ! az account show >/dev/null 2>&1; then
-    echo "Azure login required. Run: az login" >&2
-    exit 1
-fi
-
-if [[ ${#TARGETS[@]} -eq 0 ]]; then
-    while IFS=$'\t' read -r resource_group app_name; do
-        case "$app_name" in
-            scintpi-dash-*|scintpidashboard*)
-                TARGETS+=("$resource_group/$app_name")
-                ;;
-        esac
-    done < <(az webapp list --query '[].[resourceGroup,name]' --output tsv)
-fi
-
-if [[ ${#TARGETS[@]} -eq 0 ]]; then
-    echo "No ScintPi dashboard web apps were found in the current subscription." >&2
-    echo "Pass targets explicitly as RESOURCE_GROUP/WEBAPP." >&2
-    exit 1
-fi
-
-subscription_id="$(az account show --query id --output tsv)"
-
-echo "Dashboard targets:"
-printf '  - %s\n' "${TARGETS[@]}"
-
-if [[ "$DRY_RUN" == true ]]; then
-    echo "Dry run complete; nothing was deployed."
-    exit 0
-fi
-
-temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/scintpi-dashboard-deploy.XXXXXX")"
-trap 'rm -rf "$temp_dir"' EXIT
-archive="$temp_dir/scintpi-dashboard.zip"
-
-(
-    cd "$CODE_DIR"
-    zip -q -j "$archive" finazure.py replay_display.py requirements.txt
-)
-
-get_setting() {
-    local resource_group="$1"
-    local app_name="$2"
-    local setting_name="$3"
-    az webapp config appsettings list \
-        --resource-group "$resource_group" \
-        --name "$app_name" \
-        --query "[?name=='$setting_name'].value | [0]" \
-        --output tsv
-}
-
-prompt_for_setting() {
-    local resource_group="$1"
-    local app_name="$2"
-    local setting_name="$3"
-    local prompt_text="$4"
-    local value
-
-    value="$(get_setting "$resource_group" "$app_name" "$setting_name")"
-    if [[ -z "$value" ]]; then
-        if [[ ! -t 0 ]]; then
-            echo "$setting_name is missing for $app_name; rerun interactively." >&2
-            exit 1
-        fi
-        read -r -p "$prompt_text for $app_name: " value
-        if [[ -z "$value" ]]; then
-            echo "$setting_name cannot be blank." >&2
-            exit 1
-        fi
-    fi
-    printf '%s' "$value"
-}
-
-for target in "${TARGETS[@]}"; do
-    resource_group="${target%%/*}"
-    app_name="${target#*/}"
-    app_resource_id="/subscriptions/$subscription_id/resourceGroups/$resource_group/providers/Microsoft.Web/sites/$app_name"
-
-    az resource show \
-        --ids "$app_resource_id" \
-        --output none
-
-    station_name="$(prompt_for_setting \
-        "$resource_group" "$app_name" STATION_NAME "Station name")"
-    station_location="$(prompt_for_setting \
-        "$resource_group" "$app_name" STATION_LOCATION "Station location")"
-    station_timezone="$(prompt_for_setting \
-        "$resource_group" "$app_name" STATION_TIMEZONE \
-        "IANA timezone (for example America/Lima)")"
-
-    echo "Configuring $app_name..."
-    az webapp config appsettings set \
-        --resource-group "$resource_group" \
-        --name "$app_name" \
-        --settings \
-            STATION_NAME="$station_name" \
-            STATION_LOCATION="$station_location" \
-            STATION_TIMEZONE="$station_timezone" \
-            HEALTH_WINDOW_HOURS=24 \
-            HEALTH_COVERAGE_THRESHOLD=0.90 \
-            WEBSITE_HEALTHCHECK_MAXPINGFAILURES=10 \
-            SCM_DO_BUILD_DURING_DEPLOYMENT=true \
-            WEBSITES_CONTAINER_START_TIME_LIMIT=1800 \
-            WEBSITES_PORT=8000 \
-        --output none
-
-    az webapp config set \
-        --resource-group "$resource_group" \
-        --name "$app_name" \
-        --linux-fx-version "PYTHON|3.10" \
-        --startup-file "gunicorn --bind=0.0.0.0:8000 --timeout 1800 --access-logfile - --error-logfile - finazure:server" \
-        --always-on true \
-        --http20-enabled true \
-        --min-tls-version 1.2 \
-        --output none
-
-    echo "Deploying $app_name..."
-    az webapp deploy \
-        --resource-group "$resource_group" \
-        --name "$app_name" \
-        --src-path "$archive" \
-        --type zip \
-        --track-status true \
-        --timeout 1800 \
-        --output none
-
-    host_name="$(az resource show \
-        --ids "$app_resource_id" \
-        --query properties.defaultHostName \
-        --output tsv)"
-    echo "Updated: https://$host_name"
-done
-
-echo "All dashboard deployments completed."

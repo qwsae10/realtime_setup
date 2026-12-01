@@ -1,169 +1,120 @@
-# ScintPi station setup
+# Adding a ScintPi station
 
-All stations can share the `scintpi-rg` resource group and
-`scintpi-app-plan`. Each station receives its own web app and storage account.
-This keeps management simple while isolating each station's data and settings.
-
-## How the system fits together
+Each station is one Raspberry Pi with a GNSS receiver, one Azure storage
+account and one dashboard web app. All stations share the resource group
+`scintpi-rg` and the B1 App Service plan `scintpi-app-plan` (Central US), so
+a new station adds a storage account (pennies per month) and nothing else that
+is billed per hour until the plan runs out of memory (roughly 4–6 dashboards).
 
 ```text
-GNSS receiver
-    ↓
-Raspberry Pi: realtime_2026 writes CSV files into RT/
-    ↓ every 5 minutes
-automation.py uploads newest files first, in parallel, and removes confirmed local copies
-    ↓
-Azure Blob Storage: rolling 72-hour buffer in the scintpi container
-    ↓
-Azure App Service mounts that container at /mounts/scintpidata
-    ↓
-finazure.py reads the CSV files and serves the dashboard
-    ↓
-/health reports website and 24-hour data-coverage health to Azure Monitor
+Receiver (USB, /dev/ttyACM0)
+    ↓ RT_V7, systemd service scintpi-collector
+~/scintpi/RT/log_w<week>_tow<tow>.csv   one file per GPS minute
+    ↓ automation.py every minute (newest first, 8 parallel uploads)
+Azure Blob  <storage account>/scintpi   (SAS via policy "pi-uploader")
+    ↓ read-only Blob mount /mounts/scintpidata
+Dash web app  https://scintpi-dash-<id>.azurewebsites.net  (+ /health, email alert)
 ```
 
-The storage limit uses an Azure lifecycle rule rather than an application
-database or cleanup tracker. Blobs become eligible for permanent deletion after
-three days since their last modification. Azure runs lifecycle cleanup in the
-background, so deletion can begin up to 24 hours after a blob becomes eligible.
+Two computers are involved. **Admin computer** (Isaac's Mac, or Azure Cloud
+Shell): holds the Azure login and runs `provision_station.sh`. **Pi**: runs
+`pi/install_pi.sh` and never holds Azure owner credentials, only an upload SAS
+limited to its own container.
 
-## What each shell script does
-
-### `setup_everything.sh`
-
-Run this on a new 64-bit Raspberry Pi. It:
-
-- collects the station ID, name, coordinates, and timezone;
-- installs the Pi and Azure command-line dependencies;
-- confirms the active Azure subscription;
-- creates or reuses the resource group, storage account, shared App Service
-  plan, and station web app;
-- calls `setup_storage_retention.sh` for the 72-hour buffer;
-- configures the uploader and the Pi's scheduled data jobs;
-- mounts the station storage in the web app; and
-- deploys and checks the dashboard.
-
-It is safe to rerun after a partial installation.
-
-### `deploy_dashboards.sh`
-
-Run this from the development computer after changing
-`website_code/finazure.py` or `requirements.txt`. It packages the dashboard,
-keeps the App Service startup settings consistent, and deploys the same current
-dashboard code to selected stations. It does not reinstall the Raspberry Pi or
-change the station's storage mount.
-
-### `setup_storage_retention.sh`
-
-Run this once for existing storage accounts. It creates or updates the
-three-day lifecycle rule for the `scintpi` container while preserving unrelated
-lifecycle rules. It also disables blob soft delete and versioning so expired
-data is actually removed instead of accumulating as hidden recoverable copies.
-
-New station installation calls this script automatically.
-
-### `setup_monitoring.sh`
-
-Run this after the dashboard containing `/health` has been deployed. It enables
-App Service Health Check and creates an Azure Monitor alert that emails when
-the website is offline or the previous 24 hours have 90% or less minute
-coverage. It does not need Gmail credentials—only the destination address.
-
-## New station
-
-Copy this project to a 64-bit Raspberry Pi, open a terminal in the project
-folder, and run:
+## 1. Describe the station (admin computer)
 
 ```bash
-chmod +x setup_everything.sh
-./setup_everything.sh
+cp stations/TEMPLATE.env stations/<id>.env
 ```
 
-The script validates the station information and Azure subscription, then
-creates missing resources or safely reuses matching resources. It can be rerun
-after a partial failure.
+Edit the copy. `<id>` is 3–12 lowercase letters/digits (`jro`, `utd`, `piura`).
+Pick a storage account name `scintpistorg<id>` (must be globally unique).
+Leave `RETENTION_DAYS` empty to keep every observation, or set a number of days
+for a rolling buffer. Commit the file; it contains no secrets.
 
-The included `realtime_2026` program is a Linux ARM64 executable, so this setup
-script intentionally stops on incompatible computers.
-
-## Local test with historic data
-
-To run the current dashboard against the archived Jicamarca realtime CSVs
-without changing Azure, run:
+## 2. Create the Azure side (admin computer)
 
 ```bash
-./run_local_historic.sh
+az login                      # once
+./provision_station.sh <id> --dry-run
+./provision_station.sh <id> --email you@example.com
 ```
 
-Then open <http://127.0.0.1:8050>. The first run creates an ignored local
-virtual environment and installs the dashboard dependencies. Stop the server
-with Control-C.
+This creates the storage account and container, web app and Blob mount, sets
+the dashboard settings from the station file, adds the email alert, deploys the
+dashboard (first deploy builds Python packages, ~10 minutes), and writes the
+Pi's upload credential to `~/.scintpi/<id>-uploader.env` (mode 600). Rerunning
+is safe: existing resources are reused, unchanged settings are not rewritten.
 
-To use a different directory of realtime CSV files, pass it as the first
-argument:
+## 3. Prepare the Pi
+
+Use Raspberry Pi OS **64-bit** (Bookworm or later) and a strong password.
+
+1. Remote access (recommended): install ZeroTier and join the station network.
+   Authorize the new member in ZeroTier Central and note its managed IP.
+   ```bash
+   curl -s https://install.zerotier.com | sudo bash
+   sudo zerotier-cli join <network-id>
+   sudo systemctl enable zerotier-one
+   ```
+2. SSH key login from the admin computer, then disable password SSH if desired:
+   ```bash
+   ssh-copy-id -i ~/.ssh/<key>.pub pi@<pi-address>
+   ```
+3. Get the code and the credential onto the Pi:
+   ```bash
+   # on the Pi
+   git clone https://github.com/qwsae10/realtime_setup.git ~/realtime_setup
+   # on the admin computer
+   scp ~/.scintpi/<id>-uploader.env pi@<pi-address>:~/
+   ```
+4. Collector binary: until `pi/collector/RT_V7.c` is committed, copy the
+   working binary from an existing station (it is ARM64 and self-contained):
+   ```bash
+   scp pi@<jro-address>:scintpi/RT_V7 pi@<pi-address>:scintpi/RT_V7
+   ```
+
+## 4. Install on the Pi
 
 ```bash
-./run_local_historic.sh /path/to/realtime/csv/files
+cd ~/realtime_setup
+./pi/install_pi.sh ~/<id>-uploader.env
+rm ~/<id>-uploader.env        # the installer keeps a private copy
 ```
 
-## Update all dashboards
+The installer sets the clock to UTC with NTP, creates a Python venv with
+`azure-storage-blob`, installs the uploader with a one-minute `flock` cron job
+(`~/scintpi/upload_rt.log`, rotated weekly), and runs the collector as the
+`scintpi-collector` systemd service. It backs up any existing uploader and
+crontab first and does not overwrite an existing `RT_V7` unless asked with
+`--rebuild-collector`.
 
-Preview which apps will change:
+## 5. Verify end to end
 
 ```bash
-./deploy_dashboards.sh --dry-run
+ls -lt ~/scintpi/RT | head -3          # a new file each minute
+tail -3 ~/scintpi/upload_rt.log         # "uploaded" counts, no "Failed"
+curl -s https://scintpi-dash-<id>.azurewebsites.net/health
 ```
 
-Deploy the current dashboard to those apps:
+`/health` should report `"status":"healthy"` and a `latest_data_utc` within a
+few minutes of now. Observation times come from the receiver (GPS week/TOW),
+not the Pi clock; the dashboard subtracts 18 s for UTC.
 
-```bash
-./deploy_dashboards.sh
-```
+## Updating
 
-## Update one existing station
+- Dashboard code: `./deploy_dashboards.sh <id>` (see DASHBOARD_DEPLOYMENT.md).
+- Uploader on a Pi: `git pull` in `~/realtime_setup`, rerun `./pi/install_pi.sh`
+  with the env file (`~/scintpi/uploader.env` works).
+- Reissue a Pi credential: `./provision_station.sh <id> --new-sas`. To revoke all
+  outstanding credentials for a station, delete the container's `pi-uploader`
+  stored access policy in the portal and rerun provisioning.
 
-Dashboard-only changes do not require touching the Pi:
+## Existing stations
 
-```bash
-./deploy_dashboards.sh RESOURCE_GROUP/WEBAPP
-```
-
-If storage retention has not been configured for that station, run once:
-
-```bash
-./setup_storage_retention.sh RESOURCE_GROUP/STORAGE_ACCOUNT
-```
-
-If monitoring has not been configured, run once:
-
-```bash
-./setup_monitoring.sh YOUR_EMAIL@gmail.com RESOURCE_GROUP/WEBAPP
-```
-
-For changes to `data_log/automation.py` or `realtime_2026`, copy the updated
-file to the station Raspberry Pi and rerun `./setup_everything.sh`. The script
-reuses the station's existing Azure resources and refreshes the local jobs.
-
-## Add email monitoring
-
-```bash
-./setup_monitoring.sh --dry-run YOUR_EMAIL@gmail.com
-./setup_monitoring.sh YOUR_EMAIL@gmail.com
-```
-
-The email is registered with Azure Monitor; Gmail credentials are not needed.
-The monitor covers both availability and recent data coverage.
-
-The scripts operate on the current Azure subscription. If stations are split
-across subscriptions, use `az account set --subscription NAME` and run the
-relevant command once in each subscription.
-
-## Existing UTD station
-
-Keep the existing `scintpi-rg` resources. Do not delete and recreate the UTD
-station. Update its web app and configure its rolling storage buffer in place:
-
-```bash
-./deploy_dashboards.sh scintpi-rg/scintpi-dash-utd
-./setup_storage_retention.sh scintpi-rg/scintpistorgutd
-```
+`stations/jro.env` and `stations/utd.env` mirror the live settings verified on
+2026-12-01. The JRO Pi predates this installer: it runs `RT_V7` from an
+`@reboot` cron entry and `automation.py` with an embedded connection string.
+Its uploader logic matches `pi/automation.py`; migrating it to the SAS file and
+systemd service is optional. Older collectors (`RT_V5.c`, `RT_V6.c`, the
+`realtime_2026` binary) are kept in `pi/legacy/` for reference only.

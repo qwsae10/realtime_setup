@@ -1,88 +1,40 @@
 #!/usr/bin/env bash
+# Apply a station's Blob lifecycle (deletion) rule from stations/<id>.env.
+#
+#   ./setup_storage_retention.sh [--dry-run] utd
+#
+# Stations with RETENTION_DAYS empty (e.g. jro, the research archive) are
+# refused, and there is no "all accounts" default: deletion is always explicit.
+# The rule permanently deletes block blobs in the station container after
+# RETENTION_DAYS days since last modification, and disables soft delete and
+# versioning so expired data does not keep accumulating invisibly.
 set -Eeuo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib/station.sh"
 
-RETENTION_DAYS=3
-RULE_NAME="delete-scintpi-data-after-72-hours"
-CONTAINER_PREFIX="scintpi/"
 DRY_RUN=false
-TARGETS=()
-
-usage() {
-    cat <<'EOF'
-Usage:
-  ./setup_storage_retention.sh [--dry-run] [RESOURCE_GROUP/STORAGE_ACCOUNT ...]
-
-Examples:
-  ./setup_storage_retention.sh --dry-run
-  ./setup_storage_retention.sh
-  ./setup_storage_retention.sh scintpi-rg/scintpistorgutd
-
-With no explicit targets, the script configures storage accounts in the current
-Azure subscription whose names begin with "scintpistorg".
-
-The rule permanently deletes block blobs in the "scintpi" container after
-three days since their last modification. Blob soft delete and versioning are
-disabled so expired data does not continue accumulating invisibly.
-EOF
-}
-
+IDS=()
 for arg in "$@"; do
     case "$arg" in
-        --dry-run)
-            DRY_RUN=true
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        */*)
-            TARGETS+=("$arg")
-            ;;
-        *)
-            echo "Invalid target: $arg (expected RESOURCE_GROUP/STORAGE_ACCOUNT)" >&2
-            usage >&2
-            exit 2
-            ;;
+        --dry-run) DRY_RUN=true ;;
+        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+        -*) die "Unknown option $arg" ;;
+        *) IDS+=("$arg") ;;
     esac
 done
+[[ ${#IDS[@]} -gt 0 ]] || die "Name one or more station IDs."
+command -v python3 >/dev/null || die "python3 is required."
+require_az
 
-for command_name in az python3; do
-    if ! command -v "$command_name" >/dev/null 2>&1; then
-        echo "Missing required command: $command_name" >&2
-        exit 1
-    fi
+TARGETS=()
+DAYS=()
+for id in "${IDS[@]}"; do
+    load_station "$id"
+    [[ -n "${RETENTION_DAYS:-}" ]] || die "stations/$id.env keeps all data (RETENTION_DAYS empty); refusing to add a deletion rule."
+    TARGETS+=("$RESOURCE_GROUP/$STORAGE_ACCOUNT")
+    DAYS+=("$RETENTION_DAYS")
+    echo "  $id: delete $STORAGE_ACCOUNT/$CONTAINER_NAME blobs older than $RETENTION_DAYS days"
 done
-
-if ! az account show >/dev/null 2>&1; then
-    echo "Azure login required. Run: az login" >&2
-    exit 1
-fi
-
-subscription_name="$(az account show --query name --output tsv)"
-
-if [[ ${#TARGETS[@]} -eq 0 ]]; then
-    while IFS=$'\t' read -r resource_group account_name; do
-        case "$account_name" in
-            scintpistorg*)
-                TARGETS+=("$resource_group/$account_name")
-                ;;
-        esac
-    done < <(az storage account list \
-        --query '[].[resourceGroup,name]' \
-        --output tsv)
-fi
-
-if [[ ${#TARGETS[@]} -eq 0 ]]; then
-    echo "No ScintPi storage accounts were found in the current subscription." >&2
-    echo "Pass targets explicitly as RESOURCE_GROUP/STORAGE_ACCOUNT." >&2
-    exit 1
-fi
-
-echo "Azure subscription: $subscription_name"
-echo "Storage retention targets:"
-printf '  - %s\n' "${TARGETS[@]}"
-echo
-echo "Rule: permanently delete scintpi container blobs after 72 hours."
+CONTAINER_PREFIX="$CONTAINER_NAME/"
 
 if [[ "$DRY_RUN" == true ]]; then
     echo "Dry run complete; Azure was not changed."
@@ -92,7 +44,10 @@ fi
 temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/scintpi-retention.XXXXXX")"
 trap 'rm -rf "$temp_dir"' EXIT
 
-for target in "${TARGETS[@]}"; do
+for index in "${!TARGETS[@]}"; do
+    target="${TARGETS[$index]}"
+    RETENTION_DAYS="${DAYS[$index]}"
+    if [[ "$RETENTION_DAYS" == 3 ]]; then RULE_NAME="delete-scintpi-data-after-72-hours"; else RULE_NAME="delete-scintpi-data-after-${RETENTION_DAYS}-days"; fi
     resource_group="${target%%/*}"
     account_name="${target#*/}"
     current_policy="$temp_dir/${account_name}-current.json"
@@ -156,7 +111,7 @@ rules.append(
 output_path.write_text(json.dumps({"rules": rules}, indent=2) + "\n")
 PY
 
-    echo "Configuring 72-hour retention for $account_name..."
+    echo "Configuring ${RETENTION_DAYS}-day retention for $account_name..."
     az storage account blob-service-properties update \
         --resource-group "$resource_group" \
         --account-name "$account_name" \

@@ -16,6 +16,7 @@ import threading # Added for background updates
 from dash.exceptions import MissingCallbackContextException
 from flask import jsonify
 from replay_display import replay_display_data, replay_enabled_now, replay_status
+from data_files import select_files
 
 # --- CONFIGURATION ---
 LOCAL_DATA_DIR = os.getenv("DATA_MOUNT_PATH", "dataforday")
@@ -23,6 +24,7 @@ GLOBAL_STATUS = "Initializing..."
 DASHBOARD_REPLAY_ENABLED = os.getenv("DASHBOARD_REPLAY_ENABLED", "false").lower() == "true"
 DASHBOARD_REPLAY_UNTIL_UTC = os.getenv("DASHBOARD_REPLAY_UNTIL_UTC", "")
 UPDATE_INTERVAL_MS = 300000 # Update graphs every 5 minutes
+REFRESH_SECONDS = 120 # Re-read mounted files every 2 minutes
 S4_MIN_SAMPLES = 200 # S4 is visible only above this per-band sample count
 HEALTH_WINDOW_HOURS = float(os.getenv("HEALTH_WINDOW_HOURS", "24"))
 HEALTH_COVERAGE_THRESHOLD = float(
@@ -542,18 +544,13 @@ def fetch_and_process_local_data():
         return pd.DataFrame()
 
     try:
-        all_files = []
-        for root, dirs, files in os.walk(target_dir):
-            for f in files:
-                if f.lower().endswith(".csv"):
-                    all_files.append(os.path.join(root, f))
+        list_start = time.monotonic()
+        target_files, method = select_files(target_dir)
+        logger.info("Selected %d files by %s in %.1f s", len(target_files), method, time.monotonic() - list_start)
 
-        if not all_files:
+        if not target_files:
             GLOBAL_STATUS = f"📂 Directory found, but ZERO '.csv' files exist inside {target_dir}."
             return pd.DataFrame()
-
-        all_files.sort()
-        target_files = all_files[-1500:]
 
         df_list = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
@@ -561,7 +558,7 @@ def fetch_and_process_local_data():
             df_list = [r for r in results if r is not None and not r.empty]
 
         if not df_list:
-            GLOBAL_STATUS = f"⚠️ Found {len(all_files)} CSVs, but failed to parse them."
+            GLOBAL_STATUS = f"⚠️ Found {len(target_files)} CSVs, but failed to parse them."
             return pd.DataFrame()
 
         df = pd.concat(df_list, ignore_index=True)
@@ -673,6 +670,7 @@ def data_refresh_worker():
     """Background thread that safely refreshes GLOBAL_DF five minutes after each scan."""
     global GLOBAL_DF
     while True:
+        time.sleep(REFRESH_SECONDS)  # the initial load just ran; wait before the next scan
         try:
             logger.info("Background thread fetching new data...")
             new_df = fetch_and_process_local_data()
@@ -680,7 +678,6 @@ def data_refresh_worker():
                 GLOBAL_DF = new_df
         except Exception as e:
             logger.error(f"Background refresh failed: {e}")
-        time.sleep(300)
 
 # Start the background polling thread for real-time updates
 threading.Thread(target=data_refresh_worker, daemon=True).start()
