@@ -26,6 +26,11 @@ GLOBAL_STATUS = "Initializing..."
 DASHBOARD_REPLAY_ENABLED = os.getenv("DASHBOARD_REPLAY_ENABLED", "false").lower() == "true"
 DASHBOARD_REPLAY_UNTIL_UTC = os.getenv("DASHBOARD_REPLAY_UNTIL_UTC", "")
 UPDATE_INTERVAL_MS = 300000 # Update graphs every 5 minutes
+try:  # written by deploy_dashboards.sh; reported by /health to confirm a deploy
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "deploy_id.txt")) as _f:
+        DEPLOY_ID = _f.read().strip()
+except OSError:
+    DEPLOY_ID = "unknown"
 REFRESH_SECONDS = 120 # Re-read mounted files every 2 minutes
 S4_MIN_SAMPLES = 200 # S4 is visible only above this per-band sample count
 HEALTH_WINDOW_HOURS = float(os.getenv("HEALTH_WINDOW_HOURS", "24"))
@@ -747,6 +752,7 @@ def health_check():
             2,
         ),
         "window_hours": HEALTH_WINDOW_HOURS,
+        "deploy_id": DEPLOY_ID,
         **coverage_status,
     }
     return jsonify(response), 200 if healthy else 503

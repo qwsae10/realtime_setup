@@ -60,6 +60,21 @@ resolve_station_ids() {
 
 app_url() { printf 'https://%s.azurewebsites.net' "$WEBAPP_NAME"; }
 
+# wait_for_deploy URL DEPLOY_ID SECONDS: poll /health until the new container
+# reports DEPLOY_ID (the old one keeps answering while the new one starts).
+wait_for_deploy() {
+    local url="$1/health" id="$2" limit="$3" start=$SECONDS body
+    while (( SECONDS - start < limit )); do
+        body="$(curl -s --max-time 20 "$url" || true)"
+        if [[ "$body" == *"\"deploy_id\":\"$id\""* ]]; then
+            echo "  new code serving after $((SECONDS - start)) s: $body"
+            return 0
+        fi
+        sleep 10
+    done
+    return 1
+}
+
 # wait_for_health URL SECONDS: poll /health until it answers with JSON.
 # Returns 0 when the app is serving (healthy or not), 1 on timeout.
 wait_for_health() {

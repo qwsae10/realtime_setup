@@ -7,3 +7,4 @@ __pycache__/
 # Station upload credentials (never commit)
 uploader.env
 *-uploader.env
+website_code/deploy_id.txt
