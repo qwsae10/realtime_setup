@@ -32,11 +32,19 @@ for f in "${DASHBOARD_FILES[@]}"; do
 done
 require_az
 
+kudu_token() { az account get-access-token --resource https://management.azure.com/ --query accessToken -o tsv; }
 kudu_get() {  # kudu_get APP PATH -> file contents on stdout (empty if missing)
-    local token
-    token="$(az account get-access-token --resource https://management.azure.com/ --query accessToken -o tsv)"
-    curl -s --fail --max-time 30 -H "Authorization: Bearer $token" \
+    curl -s --fail --max-time 30 -H "Authorization: Bearer $(kudu_token)" \
         "https://$1.scm.azurewebsites.net/api/vfs/site/wwwroot/$2" || true
+}
+# kudu_put APP LOCAL_FILE NAME: write one file into wwwroot. Unlike
+# `az webapp deploy --type static`, this never restarts the site.
+kudu_put() {
+    local code
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 -X PUT \
+        -H "Authorization: Bearer $(kudu_token)" -H "If-Match: *" \
+        --data-binary @"$2" "https://$1.scm.azurewebsites.net/api/vfs/site/wwwroot/$3")"
+    [[ "$code" == 201 || "$code" == 204 ]] || die "Upload of $3 to $1 failed (HTTP $code)."
 }
 
 for id in "${STATIONS[@]}"; do
@@ -62,32 +70,35 @@ for id in "${STATIONS[@]}"; do
     fi
 
     start=$SECONDS
+    deploy_id="$(date -u +%Y%m%dT%H%M%SZ)-$(git -C "$SCINTPI_ROOT" rev-parse --short HEAD 2>/dev/null || echo local)"
+    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+    printf '%s\n' "$deploy_id" > "$tmp/deploy_id.txt"
     if [[ "$MODE" == code ]]; then
+        # Helpers first and finazure.py last, so no restart can see a
+        # finazure.py whose imports are missing.
         for f in "${DASHBOARD_FILES[@]}"; do
-            [[ "$f" == requirements.txt ]] && continue
-            echo "  uploading $f"
-            az webapp deploy -g "$RESOURCE_GROUP" -n "$WEBAPP_NAME" --type static \
-                --src-path "$CODE_DIR/$f" --target-path "/home/site/wwwroot/$f" \
-                --restart false --output none
+            [[ "$f" == requirements.txt || "$f" == finazure.py ]] && continue
+            echo "  uploading $f"; kudu_put "$WEBAPP_NAME" "$CODE_DIR/$f" "$f"
         done
-        echo "  restarting"
+        echo "  uploading finazure.py"; kudu_put "$WEBAPP_NAME" "$CODE_DIR/finazure.py" finazure.py
+        kudu_put "$WEBAPP_NAME" "$tmp/deploy_id.txt" deploy_id.txt
+        echo "  restarting ($deploy_id)"
         az webapp restart -g "$RESOURCE_GROUP" -n "$WEBAPP_NAME" --output none
-        sleep 45  # let the old container stop so the health poll sees the new one
     else
         # A ZIP deploy replaces wwwroot, so the environment must be rebuilt by Oryx.
         az webapp config appsettings set -g "$RESOURCE_GROUP" -n "$WEBAPP_NAME" \
             --settings SCM_DO_BUILD_DURING_DEPLOYMENT=true --output none
-        tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
         (cd "$CODE_DIR" && zip -q -j "$tmp/dashboard.zip" "${DASHBOARD_FILES[@]}")
+        zip -q -j "$tmp/dashboard.zip" "$tmp/deploy_id.txt"
         echo "  uploading ZIP and rebuilding (several minutes)"
         az webapp deploy -g "$RESOURCE_GROUP" -n "$WEBAPP_NAME" --type zip \
             --src-path "$tmp/dashboard.zip" --track-status true --timeout 1800 --output none
     fi
 
-    if wait_for_health "$(app_url)" 900; then
+    if wait_for_deploy "$(app_url)" "$deploy_id" 900; then
         echo "  done in $((SECONDS - start)) s: $(app_url)"
     else
-        echo "⚠️  $WEBAPP_NAME did not answer /health within 15 minutes; check its log stream." >&2
+        echo "⚠️  $WEBAPP_NAME is not serving $deploy_id after 15 minutes; check its log stream." >&2
         exit 1
     fi
 done
